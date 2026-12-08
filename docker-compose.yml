@@ -1,0 +1,125 @@
+services:
+
+  # 1) Génération des données (clients, ventes, stocks) -> ./data/raw
+  generator:
+    build: ./app
+    command: python generate_data.py
+    volumes:
+      - ./data:/data
+
+  # 2) MinIO : buckets bronze / silver / gold
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  # 3) Ingestion : CSV -> bucket bronze
+  ingestion:
+    build: ./app
+    command: python ingest.py
+    environment:
+      MINIO_ENDPOINT: minio:9000
+      MINIO_USER: minioadmin
+      MINIO_PASSWORD: minioadmin
+    volumes:
+      - ./data:/data
+    depends_on:
+      generator:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
+
+  # 4) Postgres : entrepôt central (star schema)
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: warehouse
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d warehouse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # 5) PySpark : un manager (master) + un worker
+  spark-master:
+    build: ./spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master
+    ports:
+      - "8080:8080"   # UI master
+      - "7077:7077"
+
+  spark-worker:
+    build: ./spark
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 1g
+      SPARK_WORKER_DIR: /tmp/spark-work
+    ports:
+      - "8081:8081"   # UI worker
+    depends_on:
+      - spark-master
+
+  # Job ETL : bronze -> silver -> gold -> Postgres
+  spark-job:
+    build: ./spark
+    command: >
+      /opt/spark/bin/spark-submit
+      --master spark://spark-master:7077
+      --conf spark.driver.host=spark-job
+      --conf spark.driver.bindAddress=0.0.0.0
+      --conf spark.executor.memory=512m
+      /opt/spark/work-dir/etl.py
+    environment:
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_USER: minioadmin
+      MINIO_PASSWORD: minioadmin
+      PG_URL: jdbc:postgresql://postgres:5432/warehouse
+      PG_USER: postgres
+      PG_PASSWORD: postgres
+    depends_on:
+      ingestion:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+
+  # 6) Superset : BI
+  superset:
+    build: ./superset
+    environment:
+      SUPERSET_SECRET_KEY: change-me-please-123456789
+    ports:
+      - "8088:8088"
+    volumes:
+      - superset_home:/app/superset_home
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: >
+      bash -c "superset db upgrade &&
+      superset fab create-admin --username admin --firstname Admin --lastname User --email admin@example.com --password admin || true;
+      superset init &&
+      /usr/bin/run-server.sh"
+
+volumes:
+  minio_data:
+  pg_data:
+  superset_home:
